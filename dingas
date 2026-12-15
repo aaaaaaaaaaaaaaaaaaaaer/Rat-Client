@@ -1,0 +1,755 @@
+-- DINGUS HUB (place 13924946576 / universe 4826476142) - XELIB
+-- Controls: RightControl = open/close menu (set in XELIB)
+if getgenv().DINGUS_HUB_LOADED and getgenv().DINGUS_HUB_STATE and getgenv().DINGUS_HUB_STATE.alive then
+    pcall(getgenv().DINGUS_HUB_STATE.teardown)
+end
+getgenv().DINGUS_HUB_LOADED = true
+
+local STATE = { alive = true }
+getgenv().DINGUS_HUB_STATE = STATE
+local function onCleanup(fn)
+    table.insert(STATE.cleanup, fn)
+end
+STATE.cleanup = {}
+STATE.teardown = function()
+    if not STATE.alive then return end
+    STATE.alive = false
+    pcall(function() if STATE.win and STATE.win.Destroy then STATE.win:Destroy() end end)
+    for _, fn in ipairs(STATE.cleanup) do pcall(fn) end
+    STATE.cleanup = {}
+    pcall(function()
+        for _, n in ipairs({ "DINGUS_HUB_HIGHLIGHTS", "DINGUS_HUB_NPCS" }) do
+            local f = workspace:FindFirstChild(n)
+            if f then f:Destroy() end
+        end
+    end)
+    getgenv().DINGUS_HUB_LOADED = false
+end
+
+-- /--- requires ---\
+local RS = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+local LP = Players.LocalPlayer
+local CAM = workspace.CurrentCamera
+
+local ClientTaskManager = require(RS:WaitForChild("Modules"):WaitForChild("ClientTaskManager"))
+local ClientRoundHandler = require(RS:WaitForChild("Modules"):WaitForChild("ClientRoundHandler"))
+local ClientDataManager = require(RS:WaitForChild("Modules"):WaitForChild("ClientDataManager"))
+local config = require(RS:WaitForChild("config"))
+local PlayerBuffLogic = nil
+pcall(function()
+    PlayerBuffLogic = require(RS.Modules.PlayerController.PlayerBuffLogic)
+end)
+
+-- /--- game helpers ---\
+local function getChar()
+    return LP.Character
+end
+
+local function rootOf(char)
+    local c = char or getChar()
+    if not c then return nil end
+    local h = c:FindFirstChild("Rig")
+    if h then return h:FindFirstChild("HumanoidRootPart") end
+    return c:FindFirstChild("HumanoidRootPart")
+end
+
+local function posOf(char)
+    local r = rootOf(char)
+    return r and r.Position or nil
+end
+
+local function getTeam(player)
+    local ok, data = pcall(function()
+        return ClientDataManager.GetPlayerData(player)
+    end)
+    if ok and data then return data.Team end
+    return nil
+end
+
+local function isAlive(char)
+    local c = char or getChar()
+    if not c then return false end
+    local h = c:FindFirstChild("Rig")
+    h = h and h:FindFirstChild("Humanoid") or c:FindFirstChild("Humanoid")
+    return h ~= nil and h.Health > 0
+end
+
+local function getTaskList()
+    local list = {}
+    local ok, tasks = pcall(ClientTaskManager.GetRegisteredTasks)
+    if ok and type(tasks) == "table" then
+        for _, t in pairs(tasks) do
+            if type(t) == "table" then table.insert(list, t) end
+        end
+    end
+    return list
+end
+
+local TASK_COLORS = {
+    WHITE  = Color3.fromRGB(240, 240, 240),
+    RED    = Color3.fromRGB(235, 64, 52),
+    GREEN  = Color3.fromRGB(63, 222, 103),
+    PURPLE = Color3.fromRGB(186, 85, 211),
+}
+
+-- /--- XELIB ---\
+local LIB_SRC = "https://raw.githubusercontent.com/aaaaaaaaaaaaaaaaaaaaer/XENOX-V2/refs/heads/main/LibraryV2"
+local XELIB = loadstring(game:HttpGet(LIB_SRC))()
+local WIN = XELIB:MakeWindow {
+    Name = "DINGUS HUB",
+    SubTitle = "by hub",
+    Theme = "Default",
+    ToggleKey = Enum.KeyCode.RightControl,
+}
+STATE.win = WIN
+
+-- /--- config ---\
+local CFG = {
+    espEnabled = false,
+    espBoxes = true,
+    espNames = true,
+    espTeam = true,
+    espDistance = true,
+    espTeamColor = false,
+    wallhack = false,
+    wallhackColor = Color3.fromRGB(255, 0, 0),
+
+    taskEsp = false,
+    taskDistance = true,
+
+    speedEnabled = false,
+    speedMult = 1.8,
+    jumpEnabled = false,
+    jumpMult = 2.0,
+    noclip = false,
+    antiAfk = false,
+    fullbright = false,
+    fov = false,
+    fovValue = 90,
+}
+
+-- /--- drawing ESP ---\
+local ESP = { objects = {} }
+local ESP_FONT = 2
+
+local function clearEsp()
+    for _, obj in pairs(ESP.objects) do
+        pcall(function() obj.box:Remove() end)
+        pcall(function() obj.name:Remove() end)
+        pcall(function() obj.team:Remove() end)
+        pcall(function() obj.dist:Remove() end)
+        pcall(function() obj.line:Remove() end)
+    end
+    ESP.objects = {}
+end
+onCleanup(clearEsp)
+
+local function makeEspEntry(key)
+    local box = Drawing.new("Square")
+    box.Thickness = 2
+    box.Filled = false
+    box.Transparency = 1
+    box.Visible = false
+    local name = Drawing.new("Text")
+    name.Size = 16
+    name.Center = true
+    name.Outline = true
+    name.Font = ESP_FONT
+    name.Visible = false
+    local team = Drawing.new("Text")
+    team.Size = 14
+    team.Center = true
+    team.Outline = true
+    team.Font = ESP_FONT
+    team.Visible = false
+    local dist = Drawing.new("Text")
+    dist.Size = 14
+    dist.Center = true
+    dist.Outline = true
+    dist.Font = ESP_FONT
+    dist.Visible = false
+    ESP.objects[key] = { box = box, name = name, team = team, dist = dist }
+    return ESP.objects[key]
+end
+
+local function destroyEspEntry(key)
+    local obj = ESP.objects[key]
+    if not obj then return end
+    pcall(function() obj.box:Remove() end)
+    pcall(function() obj.name:Remove() end)
+    pcall(function() obj.team:Remove() end)
+    pcall(function() obj.dist:Remove() end)
+    ESP.objects[key] = nil
+end
+
+local function getCharacterRoot(player)
+    -- characters live in Workspace.HighlightContainer, named by username
+    local hc = workspace:FindFirstChild("HighlightContainer")
+    local model = hc and hc:FindFirstChild(player.Name) or workspace:FindFirstChild(player.Name)
+    if not model then return nil, nil end
+    local h = model:FindFirstChild("Rig")
+    local hrp = h and h:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("HumanoidRootPart")
+    local hum = h and h:FindFirstChild("Humanoid") or model:FindFirstChild("Humanoid")
+    return hrp, hum, model
+end
+
+local function getNpcRoots()
+    local roots = {}
+    for _, model in ipairs(workspace:GetChildren()) do
+        if model.Name == "PlayerCharacter" and model:IsA("Model") then
+            local hrp = model:FindFirstChild("HumanoidRootPart")
+            if hrp then table.insert(roots, hrp) end
+        end
+    end
+    return roots
+end
+
+local function worldToScreen(pos)
+    local v, onScreen = CAM:WorldToViewportPoint(pos)
+    return Vector2.new(v.X, v.Y), onScreen, v.Z
+end
+
+local function updateEsp()
+    local camPos = CAM.CFrame.Position
+    local myTeam = getTeam(LP)
+    local seen = {}
+
+    -- players
+    if CFG.espEnabled then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LP then
+                local hrp, hum, model = getCharacterRoot(player)
+                if hrp and isAlive(model) then
+                    seen[player.Name] = true
+                    local pos = hrp.Position
+                    local screen, onScreen = worldToScreen(pos)
+                    local obj = ESP.objects[player.Name] or makeEspEntry(player.Name)
+                    local team = getTeam(player)
+                    local color = (CFG.espTeamColor and team and team == "Hider" and Color3.fromRGB(80, 200, 255))
+                        or (team == "Hunter" and Color3.fromRGB(255, 60, 60))
+                        or Color3.fromRGB(255, 255, 255)
+                    if onScreen then
+                        -- box: project feet and head
+                        local hrpTop = pos + Vector3.new(0, 3, 0)
+                        local hrpBot = pos - Vector3.new(0, 3, 0)
+                        local _, s1 = CAM:WorldToViewportPoint(hrpTop)
+                        local _, s2 = CAM:WorldToViewportPoint(hrpBot)
+                        -- simpler: fixed-size box around screen point
+                        local size = math.clamp(1200 / math.max(1, (pos - camPos).Magnitude), 12, 300)
+                        if CFG.espBoxes then
+                            obj.box.Size = Vector2.new(size * 0.55, size)
+                            obj.box.Position = Vector2.new(screen.X - size * 0.275, screen.Y - size * 0.5)
+                            obj.box.Color = color
+                            obj.box.Visible = true
+                        else
+                            obj.box.Visible = false
+                        end
+                        local yOffset = -size * 0.5 - 18
+                        if CFG.espNames then
+                            obj.name.Text = player.DisplayName
+                            obj.name.Color = color
+                            obj.name.Position = Vector2.new(screen.X, screen.Y + yOffset)
+                            obj.name.Visible = true
+                            yOffset = yOffset + 16
+                        else
+                            obj.name.Visible = false
+                        end
+                        if CFG.espTeam and team then
+                            obj.team.Text = team
+                            obj.team.Color = team == "Hunter" and Color3.fromRGB(255, 100, 100) or Color3.fromRGB(120, 220, 255)
+                            obj.team.Position = Vector2.new(screen.X, screen.Y + yOffset)
+                            obj.team.Visible = true
+                            yOffset = yOffset + 16
+                        else
+                            obj.team.Visible = false
+                        end
+                        if CFG.espDistance then
+                            obj.dist.Text = string.format("[%dm]", math.floor((pos - camPos).Magnitude + 0.5))
+                            obj.dist.Color = Color3.fromRGB(200, 200, 200)
+                            obj.dist.Position = Vector2.new(screen.X, screen.Y + yOffset)
+                            obj.dist.Visible = true
+                        else
+                            obj.dist.Visible = false
+                        end
+                    else
+                        obj.box.Visible = false
+                        obj.name.Visible = false
+                        obj.team.Visible = false
+                        obj.dist.Visible = false
+                    end
+                end
+            end
+        end
+    end
+
+    -- remove stale player entries
+    for name, _ in pairs(ESP.objects) do
+        local p = Players:FindFirstChild(name)
+        if not p or not seen[name] then
+            destroyEspEntry(name)
+        end
+    end
+end
+
+-- /--- NPC ESP (red boxes on workspace.PlayerCharacter models) ---\
+local NPC_HL_NAME = "DINGUS_HUB_NPCESP"
+local NPC_FOLDER = "DINGUS_HUB_NPCS"
+local function refreshNpcEsp()
+    local container = workspace:FindFirstChild(NPC_FOLDER)
+    if container then container:Destroy() end
+    if not CFG.espEnabled then return end
+    container = Instance.new("Folder")
+    container.Name = NPC_FOLDER
+    container.Parent = workspace
+    for _, model in ipairs(workspace:GetChildren()) do
+        if model.Name == "PlayerCharacter" and model:IsA("Model") then
+            local hl = Instance.new("Highlight")
+            hl.Name = NPC_HL_NAME
+            hl.FillColor = Color3.fromRGB(255, 60, 60)
+            hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+            hl.FillTransparency = 0.75
+            hl.OutlineTransparency = 0.2
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.Adornee = model
+            hl.Parent = container
+        end
+    end
+end
+onCleanup(function()
+    local container = workspace:FindFirstChild(NPC_FOLDER)
+    if container then container:Destroy() end
+end)
+
+-- /--- task ESP ---\
+local TASK_HL_NAME = "DINGUS_HUB_TASKESP"
+local taskHighlights = {}
+local function clearTaskHighlights()
+    for _, hl in pairs(taskHighlights) do pcall(function() hl:Destroy() end) end
+    taskHighlights = {}
+end
+onCleanup(clearTaskHighlights)
+
+local function refreshTaskEsp()
+    clearTaskHighlights()
+    if not CFG.taskEsp then return end
+    local container = workspace:FindFirstChild("DINGUS_HUB_HIGHLIGHTS")
+    if not container then
+        container = Instance.new("Folder")
+        container.Name = "DINGUS_HUB_HIGHLIGHTS"
+        container.Parent = workspace
+    end
+    for _, task in ipairs(getTaskList()) do
+        if task.Instance then
+            local hl = Instance.new("Highlight")
+            hl.Name = TASK_HL_NAME
+            local c = TASK_COLORS[task.TaskType] or Color3.fromRGB(255, 255, 255)
+            hl.FillColor = c
+            hl.OutlineColor = c
+            hl.FillTransparency = 0.6
+            hl.OutlineTransparency = 0
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.Adornee = task.Instance
+            hl.Parent = container
+            table.insert(taskHighlights, hl)
+        end
+    end
+end
+
+local taskDistLabels = {}
+local function clearTaskDistLabels()
+    for _, d in pairs(taskDistLabels) do pcall(function() d:Remove() end) end
+    taskDistLabels = {}
+end
+onCleanup(clearTaskDistLabels)
+
+local function updateTaskEsp()
+    if not CFG.taskEsp then
+        clearTaskDistLabels()
+        return
+    end
+    local camPos = CAM.CFrame.Position
+    local live = {}
+    for _, task in ipairs(getTaskList()) do
+        if task.Instance and task.CFrame then
+            local key = tostring(task.TaskID or task.Instance)
+            live[key] = true
+            if CFG.taskDistance then
+                local screen, onScreen = worldToScreen(task.CFrame.Position)
+                local d = taskDistLabels[key]
+                if not d then
+                    d = Drawing.new("Text")
+                    d.Size = 14
+                    d.Center = true
+                    d.Outline = true
+                    d.Font = ESP_FONT
+                    taskDistLabels[key] = d
+                end
+                if onScreen then
+                    d.Text = string.format("%s [%dm]", task.TaskTitle or "Task", math.floor((task.CFrame.Position - camPos).Magnitude + 0.5))
+                    d.Color = TASK_COLORS[task.TaskType] or Color3.fromRGB(255, 255, 255)
+                    d.Position = Vector2.new(screen.X, screen.Y - 30)
+                    d.Visible = true
+                else
+                    d.Visible = false
+                end
+            end
+        end
+    end
+    for key, d in pairs(taskDistLabels) do
+        if not live[key] then
+            pcall(function() d:Remove() end)
+            taskDistLabels[key] = nil
+        end
+    end
+end
+
+-- /--- wallhack (highlight all players through walls) ---\
+local WH_NAME = "DINGUS_HUB_WALLHACK"
+local wallhackHighlights = {}
+local function clearWallhack()
+    for _, hl in pairs(wallhackHighlights) do pcall(function() hl:Destroy() end) end
+    wallhackHighlights = {}
+    local hc = workspace:FindFirstChild("HighlightContainer")
+    if hc then
+        for _, m in ipairs(hc:GetChildren()) do
+            local h = m:FindFirstChild(WH_NAME)
+            if h then h:Destroy() end
+        end
+    end
+end
+onCleanup(clearWallhack)
+
+local function refreshWallhack()
+    clearWallhack()
+    if not CFG.wallhack then return end
+    local hc = workspace:FindFirstChild("HighlightContainer")
+    if not hc then return end
+    for _, model in ipairs(hc:GetChildren()) do
+        if model:IsA("Model") and model.Name ~= LP.Name then
+            local hl = Instance.new("Highlight")
+            hl.Name = WH_NAME
+            hl.FillColor = CFG.wallhackColor
+            hl.OutlineColor = CFG.wallhackColor
+            hl.FillTransparency = 0.85
+            hl.OutlineTransparency = 0
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.Adornee = model
+            hl.Parent = model
+            table.insert(wallhackHighlights, hl)
+        end
+    end
+end
+
+-- /--- movement: mutate config.DefaultController ---\
+local baseWalk = config.DefaultController.WALKSPEED
+local baseJump = config.DefaultController.JUMP_HEIGHT
+local sprintWalk = config.DefaultController.SPRINT_SPEED
+
+local speedBuffRegistered = false
+local function ensureSpeedBuff()
+    if speedBuffRegistered or not PlayerBuffLogic then return end
+    local ok = pcall(function()
+        PlayerBuffLogic.RegisterBuff {
+            Validate = function() return true end,
+            Walkspeed = function(_, v)
+                if CFG.speedEnabled then return v * CFG.speedMult end
+                return v
+            end,
+        }
+    end)
+    speedBuffRegistered = ok
+end
+
+local function applyMovementConfig()
+    local dc = config.DefaultController
+    if CFG.speedEnabled then
+        dc.WALKSPEED = baseWalk * CFG.speedMult
+        dc.SPRINT_SPEED = sprintWalk * CFG.speedMult
+    else
+        dc.WALKSPEED = baseWalk
+        dc.SPRINT_SPEED = sprintWalk
+    end
+    if CFG.jumpEnabled then
+        dc.JUMPING_ENABLED = true
+        dc.JUMP_HEIGHT = baseJump * CFG.jumpMult
+    else
+        dc.JUMP_HEIGHT = baseJump
+        -- leave JUMPING_ENABLED as-is once enabled so user keeps jump control;
+        -- restoring original value:
+        dc.JUMPING_ENABLED = false
+    end
+end
+
+-- /--- noclip ---\
+local function applyNoclip()
+    if not CFG.noclip then return end
+    local model = getChar()
+    if not model then return end
+    for _, part in ipairs(model:GetDescendants()) do
+        if part:IsA("BasePart") and part.CanCollide then
+            part.CanCollide = false
+        end
+    end
+end
+onCleanup(function()
+    local model = getChar()
+    if model then
+        for _, part in ipairs(model:GetDescendants()) do
+            if part:IsA("BasePart") then part.CanCollide = true end
+        end
+    end
+end)
+
+-- /--- spectate ---\
+local spectateTarget = nil
+local function stopSpectate()
+    spectateTarget = nil
+    CAM.CameraType = Enum.CameraType.Custom
+    local char = getChar()
+    if char then CAM.CameraSubject = char:FindFirstChild("Rig") and char.Rig:FindFirstChild("Humanoid") or char:FindFirstChild("Humanoid") end
+end
+local function startSpectate(player)
+    local hrp, hum, model = getCharacterRoot(player)
+    if not model then return end
+    spectateTarget = player
+    CAM.CameraSubject = hum
+end
+onCleanup(stopSpectate)
+
+-- /--- anti-AFK ---\
+local afkConn = nil
+local function setAntiAfk(on)
+    if on and not afkConn then
+        local VirtualUser = game:GetService("VirtualUser")
+        afkConn = LP.Idled:Connect(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new(0, 0))
+        end)
+    elseif not on and afkConn then
+        afkConn:Disconnect()
+        afkConn = nil
+    end
+end
+onCleanup(function() setAntiAfk(false) end)
+
+-- /--- fullbright / FOV ---\
+local Lighting = game:GetService("Lighting")
+local oldLightingBrightness = Lighting.Brightness
+local oldLightingClockTime = Lighting.ClockTime
+local function setFullbright(on)
+    if on then
+        Lighting.Brightness = 2
+        Lighting.ClockTime = 14
+        Lighting.GlobalShadows = false
+    else
+        Lighting.Brightness = oldLightingBrightness
+        Lighting.ClockTime = oldLightingClockTime
+        Lighting.GlobalShadows = true
+    end
+end
+onCleanup(function() setFullbright(false) end)
+
+local function setFov(on)
+    if on then
+        CAM.FieldOfView = CFG.fovValue
+    else
+        CAM.FieldOfView = 70
+    end
+end
+onCleanup(function() setFov(false) end)
+
+-- /--- tabs ---\
+local TabEsp = WIN:AddTab("ESP", "wallhacks & tracking")
+local TabMove = WIN:AddTab("Movement", "speed, jump, noclip")
+local TabVis = WIN:AddTab("Visual", "world & camera")
+local TabMisc = WIN:AddTab("Misc", "anti-afk & info")
+
+-- ESP tab
+TabEsp:AddSection("Player ESP")
+TabEsp:AddToggle("Enable ESP", false, function(v)
+    CFG.espEnabled = v
+    if not v then clearEsp() else refreshNpcEsp() end
+end, "Toggle player box ESP and NPC highlights")
+TabEsp:AddToggle("Boxes", true, function(v) CFG.espBoxes = v end)
+TabEsp:AddToggle("Names", true, function(v) CFG.espNames = v end)
+TabEsp:AddToggle("Team label", true, function(v) CFG.espTeam = v end)
+TabEsp:AddToggle("Distance", true, function(v) CFG.espDistance = v end)
+TabEsp:AddToggle("Team color", false, function(v) CFG.espTeamColor = v end, "Color boxes by Hider/Hunter team")
+
+TabEsp:AddDivider()
+TabEsp:AddSection("Wallhack")
+TabEsp:AddToggle("Enable Wallhack", false, function(v)
+    CFG.wallhack = v
+    refreshWallhack()
+end, "Highlight all players through walls")
+TabEsp:AddColorPicker("Wallhack Color", Color3.fromRGB(255, 0, 0), function(v)
+    CFG.wallhackColor = v
+    if CFG.wallhack then refreshWallhack() end
+end)
+
+TabEsp:AddDivider()
+TabEsp:AddSection("Task ESP")
+TabEsp:AddToggle("Enable Task ESP", false, function(v)
+    CFG.taskEsp = v
+    refreshTaskEsp()
+    if not v then clearTaskDistLabels() end
+end, "Highlight all tasks through walls")
+TabEsp:AddToggle("Task Distance", true, function(v) CFG.taskDistance = v end)
+
+-- Movement tab
+TabMove:AddSection("Speed")
+TabMove:AddToggle("Enable Speed", false, function(v)
+    CFG.speedEnabled = v
+    ensureSpeedBuff()
+    applyMovementConfig()
+end, "Multiply walk/sprint speed via game config")
+TabMove:AddSlider("Speed Multiplier", 1, 5, 1.8, function(v)
+    CFG.speedMult = v
+    if CFG.speedEnabled then applyMovementConfig() end
+end, "Multiplier applied to WALKSPEED and SPRINT_SPEED")
+
+TabMove:AddDivider()
+TabMove:AddSection("Jump")
+TabMove:AddToggle("Enable High Jump", false, function(v)
+    CFG.jumpEnabled = v
+    applyMovementConfig()
+end, "Enable JUMPING_ENABLED and multiply jump height")
+TabMove:AddSlider("Jump Multiplier", 1, 5, 2.0, function(v)
+    CFG.jumpMult = v
+    if CFG.jumpEnabled then applyMovementConfig() end
+end)
+
+TabMove:AddDivider()
+TabMove:AddSection("Physics")
+TabMove:AddToggle("Noclip", false, function(v)
+    CFG.noclip = v
+    if not v then
+        local model = getChar()
+        if model then
+            for _, part in ipairs(model:GetDescendants()) do
+                if part:IsA("BasePart") then part.CanCollide = true end
+            end
+        end
+    end
+end, "Walk through walls (client-side)")
+
+-- Visual tab
+TabVis:AddSection("World")
+TabVis:AddToggle("Fullbright", false, function(v)
+    CFG.fullbright = v
+    setFullbright(v)
+end, "Max brightness, disable shadows")
+TabVis:AddDivider()
+TabVis:AddSection("Camera")
+TabVis:AddToggle("Custom FOV", false, function(v)
+    CFG.fov = v
+    setFov(v)
+end, "Override camera field of view")
+TabVis:AddSlider("FOV", 60, 120, 90, function(v)
+    CFG.fovValue = v
+    if CFG.fov then setFov(true) end
+end)
+
+-- Misc tab
+TabMisc:AddSection("Anti-AFK")
+TabMisc:AddToggle("Anti-AFK", false, function(v)
+    CFG.antiAfk = v
+    setAntiAfk(v)
+end, "Prevents idle kick by simulating input")
+
+TabMisc:AddDivider()
+TabMisc:AddSection("Spectate")
+local playerNames = {}
+for _, p in ipairs(Players:GetPlayers()) do
+    if p ~= LP then table.insert(playerNames, p.Name) end
+end
+if #playerNames == 0 then playerNames = { "None" } end
+TabMisc:AddDropdown("Spectate Player", playerNames, function(v)
+    local p = Players:FindFirstChild(v)
+    if p and p ~= LP then
+        startSpectate(p)
+    end
+end, "Pick a player to follow with the camera")
+TabMisc:AddButton("Stop Spectate", function()
+    stopSpectate()
+end, "Return camera to your character")
+
+TabMisc:AddDivider()
+TabMisc:AddSection("Status")
+local statusLabel = TabMisc:AddLabel("Round: ...")
+TabMisc:AddParagraph("Info", "RightControl toggles this menu. ESP uses the Drawing API; wallhack and task ESP use Highlights.")
+
+-- /--- main loop ---\
+local acc = 0
+local scanAcc = 0
+local conn = RunService.Heartbeat:Connect(function(dt)
+    if not STATE.alive then return end
+    acc = acc + dt
+    pcall(function()
+        if CFG.espEnabled or CFG.taskEsp then
+            CAM = workspace.CurrentCamera
+            if CFG.espEnabled then updateEsp() end
+            if CFG.taskEsp then updateTaskEsp() end
+        end
+    end)
+    if CFG.noclip then pcall(applyNoclip) end
+    -- maintain custom FOV in case game resets it
+    if CFG.fov and CAM.FieldOfView ~= CFG.fovValue then
+        pcall(function() CAM.FieldOfView = CFG.fovValue end)
+    end
+    -- keep spectate camera subject pinned
+    if spectateTarget then
+        pcall(function()
+            local _, hum = getCharacterRoot(spectateTarget)
+            if hum then CAM.CameraSubject = hum end
+        end)
+    end
+    -- slow re-scan so newly spawned tasks / joined players get highlights
+    scanAcc = scanAcc + dt
+    if scanAcc >= 5 then
+        scanAcc = 0
+        pcall(function()
+            if CFG.taskEsp then refreshTaskEsp() end
+            if CFG.wallhack then refreshWallhack() end
+            if CFG.espEnabled then refreshNpcEsp() end
+        end)
+    end
+    -- throttled status label
+    if acc >= 1 then
+        acc = 0
+        pcall(function()
+            local round = ClientRoundHandler.GetActiveRound()
+            if round then
+                local okDur, dur = pcall(function()
+                    if type(round.GetRemainingRoundDuration) == "function" then
+                        return round.GetRemainingRoundDuration(round)
+                    end
+                    return 0
+                end)
+                local t = math.max(0, math.floor((okDur and dur or 0)))
+                statusLabel.Text = string.format("Round: %s | %02d:%02d", tostring(round.TitleText or "?"), t // 60, t % 60)
+            else
+                statusLabel.Text = "Round: Lobby"
+            end
+        end)
+    end
+end)
+onCleanup(function() conn:Disconnect() end)
+
+-- initial state
+pcall(refreshWallhack)
+pcall(applyMovementConfig)
+ensureSpeedBuff()
+
+WIN:Notify("DINGUS HUB", "Loaded! RightControl opens/closes the menu.", 5)
+
+local removeConn = Players.PlayerRemoving:Connect(function(p)
+    pcall(function()
+        destroyEspEntry(p.Name)
+    end)
+end)
+onCleanup(function() removeConn:Disconnect() end)
