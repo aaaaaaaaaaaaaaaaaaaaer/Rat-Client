@@ -1,5 +1,5 @@
 --!nonstrict
-local LIB_URL = "https://raw.githubusercontent.com/aaaaaaaaaaaaaaaaaaaaer/XENOX-V2/refs/heads/main/LibraryV2"
+local LIB_URL = "https://raw.githubusercontent.com/aaaaaaaaaaaaaaaaaaaaer/XENOX-V2/refs/heads/main/LibraryV2.lua"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
